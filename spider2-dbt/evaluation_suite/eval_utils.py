@@ -110,43 +110,54 @@ def compare_pandas_table(pred, gold, condition_cols=[], ignore_order=False):
     
     tolerance = 1e-2
 
-    def vectors_match(v1, v2, tol=tolerance, ignore_order_=False):
+    def sort_key(value):
+        if pd.api.types.is_scalar(value) and pd.isna(value):
+            return (2, "")
+        if isinstance(value, (int, float)):
+            return (0, value)
+        return (1, str(value))
+
+    def columns(frame):
+        # Transposing mixed numeric frames can round large integer IDs to float.
+        for _, series in frame.items():
+            values = series.tolist()
+            if ignore_order:
+                values.sort(key=sort_key)
+            yield values
+
+    def is_whole(value):
+        return isinstance(value, int) or value.is_integer()
+
+    def vectors_match(v1, v2, tol=tolerance):
         try:
-            if ignore_order_:
-                v1, v2 = (sorted(v1, key=lambda x: (x is None, str(x), isinstance(x, (int, float)))),
-                        sorted(v2, key=lambda x: (x is None, str(x), isinstance(x, (int, float)))))
             if len(v1) != len(v2):
                 return False
             for a, b in zip(v1, v2):
                 if pd.isna(a) and pd.isna(b):
                     continue
                 elif isinstance(a, (int, float)) and isinstance(b, (int, float)):
-                    if not math.isclose(float(a), float(b), abs_tol=tol):
+                    # Compare whole numbers before isclose can coerce them to float.
+                    if is_whole(a) and is_whole(b):
+                        if a != b:
+                            return False
+                    elif not math.isclose(a, b, rel_tol=0.0, abs_tol=tol):
                         return False
                 elif a != b:
                     return False
             return True
-        except Exception as e:
+        except Exception:
             return False
     
     if condition_cols != []:
         gold_cols = gold.iloc[:, condition_cols]
     else:
         gold_cols = gold
-    pred_cols = pred
-    
-    t_gold_list = gold_cols.transpose().values.tolist()
-    t_pred_list = pred_cols.transpose().values.tolist()
-    score = 1
-    for _, gold in enumerate(t_gold_list):
-        if not any(vectors_match(gold, pred, ignore_order_=ignore_order) for pred in t_pred_list):
-            score = 0
-        else:
-            for j, pred in enumerate(t_pred_list):
-                if vectors_match(gold, pred, ignore_order_=ignore_order):
-                    break
 
-    return score
+    pred_vectors = list(columns(pred))
+    for gold_vector in columns(gold_cols):
+        if not any(vectors_match(gold_vector, candidate) for candidate in pred_vectors):
+            return 0
+    return 1
     
 
 def compare_multi_pandas_table(pred, multi_gold, multi_condition_cols=[], multi_ignore_order=False):
