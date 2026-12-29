@@ -5,6 +5,7 @@ from typing import List, Union
 import os
 import os.path as osp
 import argparse
+import numpy as np
 import pandas as pd
 from google.cloud import bigquery
 import shutil
@@ -114,6 +115,10 @@ def compare_pandas_table(pred, gold, condition_cols=[], ignore_order=False):
             return False
         for a, b in zip(v1, v2):
             if pd.isna(a) and pd.isna(b):
+                continue
+            elif isinstance(a, (bool, np.bool_)) or isinstance(b, (bool, np.bool_)):
+                if not (isinstance(a, (bool, np.bool_)) and isinstance(b, (bool, np.bool_)) and bool(a) == bool(b)):
+                    return False
                 continue
             elif isinstance(a, (int, float)) and isinstance(b, (int, float)):
                 if not math.isclose(float(a), float(b), abs_tol=tol):
