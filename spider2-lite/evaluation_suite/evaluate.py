@@ -13,9 +13,15 @@ from functools import lru_cache
 from pathlib import Path
 from threading import Lock
 
+import numpy as np
 import pandas as pd
 from google.cloud import bigquery
 from tqdm import tqdm
+
+try:
+    import snowflake.connector
+except ImportError:
+    snowflake = None
 
 
 class TeeOutput:
@@ -103,6 +109,10 @@ def compare_pandas_table(pred: pd.DataFrame, gold: pd.DataFrame, condition_cols=
         for a, b in zip(v1, v2):
             if pd.isna(a) and pd.isna(b):
                 continue
+            if isinstance(a, (bool, np.bool_)) or isinstance(b, (bool, np.bool_)):
+                if not (isinstance(a, (bool, np.bool_)) and isinstance(b, (bool, np.bool_)) and bool(a) == bool(b)):
+                    return False
+                continue
             if isinstance(a, (int, float)) and isinstance(b, (int, float)):
                 if not math.isclose(float(a), float(b), abs_tol=tol):
                     return False
@@ -169,8 +179,85 @@ def get_bigquery_sql_result(sql_query: str, is_save: bool, save_dir=None, file_n
         return False, error_message
 
 
+def get_snowflake_sql_result(
+    sql_query: str,
+    database_id: str,
+    is_save: bool,
+    save_dir=None,
+    file_name: str = "result.csv",
+    timeout: int = 30,
+    instance_id=None,
+):
+    prefix = f"[{instance_id}] " if instance_id else ""
+    if snowflake is None:
+        error_message = "snowflake-connector-python is not installed."
+        print(f"{prefix}Error occurred while fetching data: {error_message}")
+        return False, error_message
+
+    credential_path = Path("snowflake_credential.json")
+    if not credential_path.exists():
+        credential_path = Path(__file__).resolve().parent / "snowflake_credential.json"
+
+    conn = None
+    cursor = None
+    programming_error = getattr(
+        getattr(snowflake.connector, "errors", None), "ProgrammingError", None
+    )
+
+    try:
+        with open(credential_path, "r") as f:
+            snowflake_credential = json.load(f)
+
+        connection_kwargs = {
+            k: v for k, v in snowflake_credential.items() if k != "session_parameters"
+        }
+        session_parameters = snowflake_credential.get("session_parameters", {}).copy()
+        session_parameters["STATEMENT_TIMEOUT_IN_SECONDS"] = timeout
+        connection_kwargs["session_parameters"] = session_parameters
+
+        conn = snowflake.connector.connect(database=database_id, **connection_kwargs)
+        cursor = conn.cursor()
+        cursor.execute(sql_query)
+        results = cursor.fetchall()
+        columns = [desc[0] for desc in (cursor.description or [])]
+        df = pd.DataFrame(results, columns=columns)
+
+        if df.empty:
+            message = "No data found for the specified query."
+            print(f"{prefix}{message}")
+            return False, message
+
+        if is_save and save_dir:
+            os.makedirs(save_dir, exist_ok=True)
+            df.to_csv(os.path.join(save_dir, file_name), index=False)
+
+        return True, None
+    except Exception as e:
+        error_message = str(e)
+        if (
+            programming_error is not None
+            and isinstance(e, programming_error)
+            and ("STATEMENT_TIMEOUT" in error_message or "SQL execution canceled" in error_message)
+        ):
+            timeout_msg = f"Query execution timed out after {timeout} seconds"
+            print(f"{prefix}{timeout_msg}")
+            return False, timeout_msg
+        print(f"{prefix}Error occurred while fetching data: {error_message}")
+        return False, error_message
+    finally:
+        if cursor is not None:
+            cursor.close()
+        if conn is not None:
+            conn.close()
+
+
 def get_sqlite_result(db_path: str, query: str, save_dir=None, file_name: str = "result.csv", chunksize: int = 500, instance_id: str = None):
     prefix = f"[{instance_id}] " if instance_id else ""
+
+    if not os.path.exists(db_path):
+        error_message = f"SQLite database file not found: {db_path}"
+        print(f"{prefix}An error occurred: {error_message}")
+        return False, error_message
 
     try:
         conn = sqlite3.connect(db_path)
@@ -234,8 +321,6 @@ def evaluate_single_sql_instance(
     timeout: int = 60,
     sqlite_base_dir: Path = None,
 ):
-    del timeout  # timeout currently unused for lite databases
-
     error_info = None
     score = 0
     pred_sql_query = ""
@@ -257,6 +342,22 @@ def evaluate_single_sql_instance(
                 file_name=result_file,
                 instance_id=instance_id,
             )
+        elif instance_id.startswith("sf"):
+            metadata = spider2sql_metadata.get(instance_id, {})
+            database_id = metadata.get("db") or metadata.get("db_id")
+            if not database_id:
+                exe_flag = False
+                dbms_error_info = f"Missing database mapping for {instance_id}"
+            else:
+                exe_flag, dbms_error_info = get_snowflake_sql_result(
+                    pred_sql_query,
+                    database_id,
+                    True,
+                    save_dir=str(thread_temp_dir),
+                    file_name=result_file,
+                    timeout=timeout,
+                    instance_id=instance_id,
+                )
         elif instance_id.startswith("local"):
             metadata = spider2sql_metadata.get(instance_id, {})
             db_name = metadata.get("db")
@@ -264,7 +365,13 @@ def evaluate_single_sql_instance(
                 exe_flag = False
                 dbms_error_info = f"Missing database mapping for {instance_id}"
             else:
-                sqlite_path = sqlite_base_dir / f"{db_name}.sqlite"
+                resolved_sqlite_dir = sqlite_base_dir or (
+                    Path(__file__).resolve().parent.parent
+                    / "resource"
+                    / "databases"
+                    / "spider2-localdb"
+                )
+                sqlite_path = resolved_sqlite_dir / f"{db_name}.sqlite"
                 exe_flag, dbms_error_info = get_sqlite_result(
                     str(sqlite_path),
                     pred_sql_query,
@@ -408,7 +515,7 @@ def evaluate_spider2sql(args, temp_dir: Path):
 
     root_dir = Path(__file__).resolve().parent.parent
     spider2sql_metadata = load_jsonl_to_dict(str(root_dir / "spider2-lite.jsonl"))
-    sqlite_base_dir = root_dir / "resource" / "databases"
+    sqlite_base_dir = root_dir / "resource" / "databases" / "spider2-localdb"
 
     result_csv_dir = None
     if mode == "sql":
