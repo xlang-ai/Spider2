@@ -40,10 +40,6 @@ class TeeOutput:
         self.file.close()
 
 
-sys.stdout = TeeOutput("log.txt")
-sys.stderr = sys.stdout
-
-
 TOTAL_GB_PROCESSED = 0.0
 GB_LOCK = Lock()
 
@@ -120,14 +116,29 @@ def compare_pandas_table(pred: pd.DataFrame, gold: pd.DataFrame, condition_cols=
     pred_cols = pred
     t_gold_list = gold_cols.transpose().values.tolist()
     t_pred_list = pred_cols.transpose().values.tolist()
-    score = 1
+    if len(t_gold_list) > len(t_pred_list):
+        return 0
 
-    for gold_vector in t_gold_list:
-        if not any(vectors_match(gold_vector, pred_vector, ignore_order_=ignore_order) for pred_vector in t_pred_list):
-            score = 0
-            break
+    # Each required column needs its own prediction. Two gold columns may
+    # both fit the same prediction within tolerance, so an earlier match
+    # must be movable to a different compatible column.
+    owners = {}
 
-    return score
+    @lru_cache(maxsize=None)
+    def matches(gold_idx, pred_idx):
+        return vectors_match(t_gold_list[gold_idx], t_pred_list[pred_idx], ignore_order_=ignore_order)
+
+    def assign(gold_idx, visited):
+        for pred_idx in range(len(t_pred_list)):
+            if pred_idx in visited or not matches(gold_idx, pred_idx):
+                continue
+            visited.add(pred_idx)
+            if pred_idx not in owners or assign(owners[pred_idx], visited):
+                owners[pred_idx] = gold_idx
+                return True
+        return False
+
+    return int(all(assign(i, set()) for i in range(len(t_gold_list))))
 
 
 def get_bigquery_sql_result(sql_query: str, is_save: bool, save_dir=None, file_name: str = "result.csv", instance_id: str = None):
@@ -491,6 +502,8 @@ def evaluate_spider2sql(args, temp_dir: Path):
 
 
 if __name__ == "__main__":
+    sys.stdout = TeeOutput("log.txt")
+    sys.stderr = sys.stdout
     parser = argparse.ArgumentParser(description="Run evaluations for NLP models.")
     parser.add_argument("--mode", type=str, choices=["sql", "exec_result"], default="sql", help="Mode of submission results")
     parser.add_argument("--result_dir", type=str, default="spider2sql_example_submit_result", help="Result directory")
